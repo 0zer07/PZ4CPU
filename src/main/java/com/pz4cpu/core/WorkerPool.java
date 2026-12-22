@@ -3,18 +3,22 @@ package com.pz4cpu.core;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Dedicated low-latency multi-core worker pool tailored for real-time game frame barriers
  * plus priority-ordered asynchronous background tasks.
  *
  * Design highlights:
- * - Generation-based work-claiming parallel-for barrier: zero Future/Runnable allocation per chunk.
+ * - Immutable per-batch snapshot publication: prevents generation/activeWorkersAllowed race
+ *   conditions and double-decrement barrier corruption.
+ * - Dekker-style parked flag + bounded safety park: prevents lost wakeups between poll() and park().
  * - Dynamic chunk claiming balances uneven per-entity workloads automatically.
  * - MainThread participates in chunk claiming so it never wastes cycles waiting at barriers.
- * - Brief spin-wait for back-to-back intra-frame barriers followed by LockSupport.park() when idle
- *   (zero polling CPU waste when the game is paused or menu-idle).
+ * - Lifecycle lock coordinates parallelFor(), reconfigure(), and shutdown() safely.
+ * - Barrier safety timeout + periodic re-unpark prevents permanent MainThread freezes.
  * - Exposes actual JVM thread IDs for authentic ThreadMXBean per-worker CPU utilization telemetry.
  */
 public final class WorkerPool {
@@ -24,15 +28,29 @@ public final class WorkerPool {
         void accept(int workerIndex, int startInclusive, int endExclusive);
     }
 
-    private static final class BatchState {
-        volatile RangeConsumer consumer;
-        volatile int count;
-        volatile int chunkSize;
-        volatile int activeWorkersAllowed;
+    /**
+     * Immutable per-dispatch batch descriptor. Workers read a single volatile reference
+     * to this object so fields from different generations can never be mixed.
+     */
+    private static final class Batch {
+        final long generation;
+        final RangeConsumer consumer;
+        final int count;
+        final int chunkSize;
+        final int activeWorkersAllowed;
         final AtomicInteger nextIndex = new AtomicInteger(0);
-        final AtomicInteger workersRemaining = new AtomicInteger(0);
-        volatile Throwable error;
-        volatile long generation = 0L;
+        final AtomicInteger workersRemaining;
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        volatile boolean cancelled = false;
+
+        Batch(long generation, RangeConsumer consumer, int count, int chunkSize, int activeWorkersAllowed) {
+            this.generation = generation;
+            this.consumer = consumer;
+            this.count = count;
+            this.chunkSize = chunkSize;
+            this.activeWorkersAllowed = activeWorkersAllowed;
+            this.workersRemaining = new AtomicInteger(activeWorkersAllowed);
+        }
     }
 
     private final class Worker implements Runnable {
@@ -40,13 +58,15 @@ public final class WorkerPool {
         volatile Thread thread;
         volatile long threadId = -1L;
         volatile boolean running = true;
+        volatile boolean parked = false;
         final AtomicLong tasksCompleted = new AtomicLong(0L);
         final AtomicLong execNanos = new AtomicLong(0L);
         final AtomicLong waitNanos = new AtomicLong(0L);
-        private long lastSeenGeneration = 0L;
+        private long lastSeenGeneration;
 
-        Worker(int workerIndex) {
+        Worker(int workerIndex, long initialGeneration) {
             this.workerIndex = workerIndex;
+            this.lastSeenGeneration = initialGeneration;
         }
 
         @Override
@@ -56,13 +76,13 @@ public final class WorkerPool {
             int idleSpins = 0;
 
             while (running && !shutdown) {
-                // 1. Check frame-critical parallel batch first
-                long gen = batch.generation;
-                if (gen != lastSeenGeneration) {
-                    lastSeenGeneration = gen;
+                // 1. Check frame-critical parallel batch first via single immutable snapshot
+                Batch b = currentBatch;
+                if (b != null && b.generation != lastSeenGeneration) {
+                    lastSeenGeneration = b.generation;
                     idleSpins = 0;
-                    if (workerIndex <= batch.activeWorkersAllowed) {
-                        executeBatchSlices(workerIndex);
+                    if (workerIndex <= b.activeWorkersAllowed) {
+                        executeBatchSlices(workerIndex, b);
                     }
                     continue;
                 }
@@ -76,27 +96,38 @@ public final class WorkerPool {
                     continue;
                 }
 
-                // 3. Short spin for back-to-back intra-frame barriers, then park cleanly
+                // 3. Short spin for back-to-back intra-frame barriers, then Dekker-safe park
                 if (idleSpins < SPIN_LIMIT) {
                     idleSpins++;
                     Thread.onSpinWait();
                 } else {
-                    LockSupport.park(this);
+                    parked = true;
+                    // Re-check all wake conditions AFTER publishing parked=true to prevent lost wakeups
+                    Batch recheck = currentBatch;
+                    if (!running || shutdown
+                            || (recheck != null && recheck.generation != lastSeenGeneration)
+                            || !asyncQueue.isEmpty()) {
+                        parked = false;
+                        idleSpins = 0;
+                        continue;
+                    }
+                    LockSupport.parkNanos(this, WORKER_PARK_SAFETY_NANOS);
+                    parked = false;
                     idleSpins = 0;
                 }
             }
         }
 
-        private void executeBatchSlices(int wIdx) {
+        private void executeBatchSlices(int wIdx, Batch b) {
             long startNs = System.nanoTime();
             int slices = 0;
             try {
-                final RangeConsumer fn = batch.consumer;
-                final int total = batch.count;
-                final int step = batch.chunkSize;
+                final RangeConsumer fn = b.consumer;
+                final int total = b.count;
+                final int step = b.chunkSize;
                 if (fn != null) {
-                    while (true) {
-                        int s = batch.nextIndex.getAndAdd(step);
+                    while (!b.cancelled) {
+                        int s = b.nextIndex.getAndAdd(step);
                         if (s >= total) break;
                         int e = Math.min(total, s + step);
                         fn.accept(wIdx, s, e);
@@ -104,9 +135,7 @@ public final class WorkerPool {
                     }
                 }
             } catch (Throwable t) {
-                if (batch.error == null) {
-                    batch.error = t;
-                }
+                b.error.compareAndSet(null, t);
             } finally {
                 long elapsed = System.nanoTime() - startNs;
                 if (slices > 0) {
@@ -115,7 +144,7 @@ public final class WorkerPool {
                     totalTasksCompleted.addAndGet(slices);
                     totalWorkerExecNanos.addAndGet(elapsed);
                 }
-                if (batch.workersRemaining.decrementAndGet() == 0) {
+                if (b.workersRemaining.decrementAndGet() == 0) {
                     Thread mt = barrierWaiter;
                     if (mt != null) {
                         LockSupport.unpark(mt);
@@ -149,11 +178,15 @@ public final class WorkerPool {
     }
 
     private static final int SPIN_LIMIT = 400; // ~20-40us spin window before OS park
+    private static final long WORKER_PARK_SAFETY_NANOS = 5_000_000L; // 5ms bounded safety park
+    private static final long BARRIER_REUNPARK_INTERVAL_NANOS = 2_000_000L; // 2ms defense-in-depth re-unpark
+    private static final long BARRIER_TIMEOUT_NANOS = 2_000_000_000L; // 2s watchdog prevents permanent MainThread freeze
 
-    private final BatchState batch = new BatchState();
+    private final ReentrantLock poolLock = new ReentrantLock();
     private final PriorityBlockingQueue<ScheduledTask> asyncQueue = new PriorityBlockingQueue<>(128);
     private final AtomicLong asyncSeq = new AtomicLong(0L);
     private final AtomicInteger pendingAsyncTasks = new AtomicInteger(0);
+    private final AtomicInteger asyncWakeCursor = new AtomicInteger(0);
 
     // Aggregate metrics
     private final AtomicLong totalTasksCompleted = new AtomicLong(0L);
@@ -161,18 +194,27 @@ public final class WorkerPool {
     private final AtomicLong totalWorkerExecNanos = new AtomicLong(0L);
     private final AtomicLong totalTaskWaitNanos = new AtomicLong(0L);
 
+    private volatile Batch currentBatch = null;
+    private long nextGeneration = 0L;
+
     private volatile Worker[] workers = new Worker[0];
     private volatile Thread barrierWaiter;
     private volatile boolean shutdown = false;
 
     public WorkerPool(int workerCount) {
-        startWorkers(Math.max(1, workerCount));
+        poolLock.lock();
+        try {
+            startWorkersLocked(Math.max(1, workerCount));
+        } finally {
+            poolLock.unlock();
+        }
     }
 
-    private synchronized void startWorkers(int count) {
+    private void startWorkersLocked(int count) {
+        long initGen = this.nextGeneration;
         Worker[] newWorkers = new Worker[count];
         for (int i = 0; i < count; i++) {
-            Worker w = new Worker(i + 1);
+            Worker w = new Worker(i + 1, initGen);
             Thread t = new Thread(w, "PZ4CPU-Worker-" + (i + 1));
             t.setDaemon(true);
             t.setPriority(Thread.NORM_PRIORITY);
@@ -183,18 +225,24 @@ public final class WorkerPool {
         this.workers = newWorkers;
     }
 
-    public synchronized void reconfigure(int newWorkerCount) {
-        int clamped = Math.max(1, Math.min(32, newWorkerCount));
-        if (clamped == workers.length && !shutdown) {
-            return;
+    public void reconfigure(int newWorkerCount) {
+        poolLock.lock();
+        try {
+            int clamped = Math.max(1, Math.min(32, newWorkerCount));
+            if (clamped == workers.length && !shutdown) {
+                return;
+            }
+            stopCurrentWorkersLocked();
+            shutdown = false;
+            startWorkersLocked(clamped);
+        } finally {
+            poolLock.unlock();
         }
-        stopCurrentWorkers();
-        shutdown = false;
-        startWorkers(clamped);
     }
 
-    private void stopCurrentWorkers() {
+    private void stopCurrentWorkersLocked() {
         Worker[] current = this.workers;
+        this.workers = new Worker[0];
         for (Worker w : current) {
             w.running = false;
             Thread t = w.thread;
@@ -222,80 +270,112 @@ public final class WorkerPool {
      */
     public void parallelFor(int count, int chunkSize, int maxWorkers, RangeConsumer consumer) {
         if (count <= 0) return;
-        Worker[] pool = this.workers;
-        int workersToUse = Math.min(pool.length, Math.max(0, maxWorkers));
 
-        // If only 1 chunk or 0 workers requested, run directly inline with zero barrier overhead
         int effChunk = Math.max(1, chunkSize);
-        if (workersToUse == 0 || count <= effChunk || shutdown) {
+        if (maxWorkers <= 0 || count <= effChunk || shutdown) {
             consumer.accept(0, 0, count);
             totalTasksCompleted.incrementAndGet();
             return;
         }
 
-        // Cap participating workers to number of extra chunks beyond MainThread's first chunk
-        int numChunks = (count + effChunk - 1) / effChunk;
-        workersToUse = Math.min(workersToUse, numChunks - 1);
-        if (workersToUse <= 0) {
-            consumer.accept(0, 0, count);
-            totalTasksCompleted.incrementAndGet();
-            return;
-        }
-
-        // Publish batch state cleanly before bumping volatile generation
-        batch.consumer = consumer;
-        batch.count = count;
-        batch.chunkSize = effChunk;
-        batch.activeWorkersAllowed = workersToUse;
-        batch.error = null;
-        batch.nextIndex.set(0);
-        batch.workersRemaining.set(workersToUse);
-        barrierWaiter = Thread.currentThread();
-
-        // Release-publish batch to workers and wake them
-        batch.generation = batch.generation + 1L;
-        for (int i = 0; i < workersToUse; i++) {
-            Thread t = pool[i].thread;
-            if (t != null) {
-                LockSupport.unpark(t);
-            }
-        }
-
-        // MainThread participates as workerIndex 0
-        int mainSlices = 0;
-        Throwable mainError = null;
+        poolLock.lock();
         try {
-            while (true) {
-                int s = batch.nextIndex.getAndAdd(effChunk);
-                if (s >= count) break;
-                int e = Math.min(count, s + effChunk);
-                consumer.accept(0, s, e);
-                mainSlices++;
+            Worker[] pool = this.workers;
+            int workersToUse = Math.min(pool.length, maxWorkers);
+            if (workersToUse == 0 || shutdown) {
+                consumer.accept(0, 0, count);
+                totalTasksCompleted.incrementAndGet();
+                return;
             }
-        } catch (Throwable t) {
-            mainError = t;
-        }
-        if (mainSlices > 0) {
-            totalTasksCompleted.addAndGet(mainSlices);
-        }
 
-        // Wait for participating workers to complete their final slices
-        int spins = 0;
-        while (batch.workersRemaining.get() > 0) {
-            if (spins < 800) {
-                spins++;
-                Thread.onSpinWait();
-            } else {
-                LockSupport.parkNanos(50_000L); // 50us safety park
+            // Cap participating workers to number of extra chunks beyond MainThread's first chunk
+            int numChunks = (count + effChunk - 1) / effChunk;
+            workersToUse = Math.min(workersToUse, numChunks - 1);
+            if (workersToUse <= 0) {
+                consumer.accept(0, 0, count);
+                totalTasksCompleted.incrementAndGet();
+                return;
             }
-        }
-        barrierWaiter = null;
-        batch.consumer = null;
 
-        Throwable err = mainError != null ? mainError : batch.error;
-        if (err != null) {
-            if (err instanceof RuntimeException re) throw re;
-            throw new RuntimeException(err);
+            // Publish immutable batch snapshot atomically before waking workers
+            long gen = ++this.nextGeneration;
+            Batch b = new Batch(gen, consumer, count, effChunk, workersToUse);
+            this.barrierWaiter = Thread.currentThread();
+            this.currentBatch = b;
+
+            for (int i = 0; i < workersToUse; i++) {
+                Thread t = pool[i].thread;
+                if (t != null) {
+                    LockSupport.unpark(t);
+                }
+            }
+
+            // MainThread participates as workerIndex 0
+            int mainSlices = 0;
+            Throwable mainError = null;
+            try {
+                while (!b.cancelled) {
+                    int s = b.nextIndex.getAndAdd(effChunk);
+                    if (s >= count) break;
+                    int e = Math.min(count, s + effChunk);
+                    consumer.accept(0, s, e);
+                    mainSlices++;
+                }
+            } catch (Throwable t) {
+                mainError = t;
+            }
+            if (mainSlices > 0) {
+                totalTasksCompleted.addAndGet(mainSlices);
+            }
+
+            // Wait for participating workers to complete their final slices (with safety watchdog)
+            int spins = 0;
+            long waitStartNs = 0L;
+            long lastReunparkNs = 0L;
+            boolean timedOut = false;
+
+            while (b.workersRemaining.get() > 0 && !shutdown) {
+                if (spins < 800) {
+                    spins++;
+                    Thread.onSpinWait();
+                } else {
+                    long now = System.nanoTime();
+                    if (waitStartNs == 0L) {
+                        waitStartNs = now;
+                        lastReunparkNs = now;
+                    } else if (now - waitStartNs >= BARRIER_TIMEOUT_NANOS) {
+                        b.cancelled = true;
+                        timedOut = true;
+                        break;
+                    } else if (now - lastReunparkNs >= BARRIER_REUNPARK_INTERVAL_NANOS) {
+                        lastReunparkNs = now;
+                        for (int i = 0; i < workersToUse; i++) {
+                            Thread t = pool[i].thread;
+                            if (t != null) {
+                                LockSupport.unpark(t);
+                            }
+                        }
+                    }
+                    LockSupport.parkNanos(50_000L); // 50us safety park
+                }
+            }
+            this.barrierWaiter = null;
+
+            if (timedOut) {
+                int remaining = b.workersRemaining.get();
+                System.err.println("[PZ4CPU] WorkerPool barrier timeout after "
+                    + (BARRIER_TIMEOUT_NANOS / 1_000_000L) + " ms (remaining=" + remaining
+                    + ", gen=" + gen + "). Triggering safe vanilla fallback.");
+                throw new RuntimeException("PZ4CPU WorkerPool barrier timeout (remaining=" + remaining + ")");
+            }
+
+            Throwable err = mainError != null ? mainError : b.error.get();
+            if (err != null) {
+                if (err instanceof RuntimeException re) throw re;
+                throw new RuntimeException(err);
+            }
+        } finally {
+            poolLock.unlock();
         }
     }
 
@@ -308,11 +388,25 @@ public final class WorkerPool {
         pendingAsyncTasks.incrementAndGet();
         asyncQueue.offer(task);
         Worker[] pool = this.workers;
-        for (Worker w : pool) {
-            Thread t = w.thread;
-            if (t != null) {
-                LockSupport.unpark(t);
-                break;
+        int len = pool.length;
+        if (len > 0) {
+            // Prefer waking a parked worker first so idle threads pick up async work immediately
+            int start = Math.floorMod(asyncWakeCursor.getAndIncrement(), len);
+            Thread fallback = null;
+            for (int i = 0; i < len; i++) {
+                Worker w = pool[(start + i) % len];
+                Thread t = w.thread;
+                if (t == null) continue;
+                if (w.parked) {
+                    LockSupport.unpark(t);
+                    return task;
+                }
+                if (fallback == null) {
+                    fallback = t;
+                }
+            }
+            if (fallback != null) {
+                LockSupport.unpark(fallback);
             }
         }
         return task;
@@ -362,8 +456,21 @@ public final class WorkerPool {
 
     public void shutdown() {
         shutdown = true;
+        Batch b = currentBatch;
+        if (b != null) {
+            b.cancelled = true;
+        }
+        Thread mt = barrierWaiter;
+        if (mt != null) {
+            LockSupport.unpark(mt);
+        }
         asyncQueue.clear();
         pendingAsyncTasks.set(0);
-        stopCurrentWorkers();
+        poolLock.lock();
+        try {
+            stopCurrentWorkersLocked();
+        } finally {
+            poolLock.unlock();
+        }
     }
 }

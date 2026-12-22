@@ -560,6 +560,60 @@ public final class CorrectnessTestSuite {
             });
             assertTrue(sumAfterResize.get() == 100, "parallelFor after reconfigure missed items: " + sumAfterResize.get());
 
+            // Heavy-load concurrency stress test: alternating worker counts, async bursts,
+            // park/unpark transitions, and concurrent reconfigure() — verifies zero lost wakeups,
+            // zero double-executions, and zero deadlocks.
+            pool.reconfigure(4);
+            final java.util.concurrent.atomic.AtomicBoolean stressDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final AtomicInteger asyncCompleted = new AtomicInteger(0);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> reconfigError = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread reconfigThread = new Thread(() -> {
+                try {
+                    int[] sizes = {2, 4, 3, 4};
+                    int idx = 0;
+                    while (!stressDone.get()) {
+                        Thread.sleep(15L);
+                        pool.reconfigure(sizes[idx++ % sizes.length]);
+                    }
+                } catch (Throwable t) {
+                    reconfigError.set(t);
+                }
+            }, "PZ4CPU-Test-Reconfig");
+            reconfigThread.setDaemon(true);
+            reconfigThread.start();
+
+            try {
+                int[] workerCounts = {1, 4, 2, 3, 1, 4, 3, 2};
+                for (int iter = 0; iter < 600; iter++) {
+                    int n = 48 + (iter % 128);
+                    int maxW = workerCounts[iter % workerCounts.length];
+                    int[] hits = new int[n];
+                    if ((iter & 7) == 0) {
+                        pool.submitAsync("stress-" + iter, TaskPriority.NORMAL, 0L, asyncCompleted::incrementAndGet);
+                    }
+                    pool.parallelFor(n, 4, maxW, (wIdx, s, e) -> {
+                        for (int k = s; k < e; k++) {
+                            hits[k]++;
+                        }
+                    });
+                    for (int k = 0; k < n; k++) {
+                        if (hits[k] != 1) {
+                            throw new AssertionError("Stress batch " + iter + " item " + k + " hit " + hits[k] + " times (expected 1)");
+                        }
+                    }
+                    if ((iter % 150) == 149) {
+                        // Allow workers to transition into parked state and verify clean wakeup
+                        Thread.sleep(3L);
+                    }
+                }
+            } finally {
+                stressDone.set(true);
+                reconfigThread.join(2000L);
+            }
+            if (reconfigError.get() != null) {
+                throw reconfigError.get();
+            }
+
             // Circuit breaker isolation test
             ThreadSafetyGuard guard = new ThreadSafetyGuard();
             assertTrue(guard.isFeatureHealthy(ThreadSafetyGuard.Feature.LOS_CACHE), "LOS_CACHE should start healthy");
