@@ -1,0 +1,13 @@
+name=PZ4CPU - Multi-Core Performance Engine
+id=PZ4CPU
+author=Xuishinerma
+modversion=1.1.1
+versionMin=42.20
+poster=poster.png
+icon=icon.png
+description=Real multi-core CPU performance engine for Project Zomboid Build 42! Offloads zombie skeletal animation evaluation, horde separation physics, character model lighting, and update bucket classification across configurable worker threads, replaces SAT box contacts with zero-allocation swept-AABB math, smooths map chunk streaming with adaptive pacing, and adds smart spatial caches with a live telemetry HUD (F7) and CSV benchmark recorder (Home). Compatible with Vanilla Isometric & Project Viewpoint 3D! Requires ZombieBuddy 2.3.0+. <LINE> <LINE> [TURKCE] Project Zomboid Build 42 icin gercek cok cekirdekli (multi-core) islemci performans motoru! Zombi iskelet animasyon hesaplamalarini, suru carpismasi/ayrisma fizigini, karakter model isiklandirmasini ve guncelleme gruplandirmasini guvenli sekilde coklu isci is parcaciklarina (worker thread) dagitir; SAT temas fizigini sifir-tahsisli swept-AABB matematigi ile hizlandirir, harita chunk yuklemesini dengeler ve canli performans ekrani (F7) ile CSV test kaydedici (Home) sunar. Hem normal Izometrik hem de Project Viewpoint 3D ile tam uyumludur. ZombieBuddy 2.3.0+ gerektirir.
+
+require=\ZombieBuddy
+ZBVersionMin=2.3.0
+javaJarFile=media/java/client/PZ4CPU.jar
+javaPkgName=com.pz4cpu

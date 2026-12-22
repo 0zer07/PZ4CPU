@@ -1,0 +1,17 @@
+# Local toolchain & decompilation scratch
+.tools/
+.scratch/
+
+# Build intermediates
+build/
+
+# IDE & OS artifacts
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+.DS_Store
+
+# Runtime logs & CSV benchmark captures
+*.log
+*.csv
